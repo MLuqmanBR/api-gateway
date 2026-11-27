@@ -337,14 +337,16 @@ function systemdUnitInfo(): UnitInfo {
   const unitPath = props.FragmentPath || null;
 
   // The unit carries no `PORT=` line — the real port comes from the `.env` in
-  // the unit's WorkingDirectory via dotenv. Prefer the repo copy (it is what
-  // the unit's comments and this CLI both document), then fall back to the
-  // installed fragment so a repo checkout without resources/systemd/ still
-  // reports the right port.
+  // the unit's WorkingDirectory via dotenv. Read the INSTALLED fragment first:
+  // it is the truth about what is actually running. `resources/systemd/` is a
+  // fallback only, because that path is owned by the native-app branch (`dev`)
+  // and carries an `__REPO_ROOT__` template rather than a usable unit — main
+  // must not ship its own copy there or every main→dev sync conflicts.
   let workDir = ROOT;
   let execStart: string | null = null;
-  const candidates = [join(ROOT, 'resources', 'systemd', SYSTEMD_UNIT)];
+  const candidates: string[] = [];
   if (unitPath) candidates.push(unitPath);
+  candidates.push(join(ROOT, 'resources', 'systemd', SYSTEMD_UNIT));
   for (const candidate of candidates) {
     try {
       const unit = readFileSync(candidate, 'utf8');
@@ -1047,7 +1049,7 @@ async function main() {
   if (cmd === 'enable') {
     const info = systemdUnitInfo();
     if (!info.exists) {
-      console.error(`No systemd unit found (${SYSTEMD_UNIT}). Install it first: see resources/systemd/.`);
+      console.error(`No systemd unit found (${SYSTEMD_UNIT}). Install it with the native-app installer (scripts/install.sh on the dev branch), or place a unit in ~/.config/systemd/user/.`);
       process.exit(1);
     }
     const r = unitEnable(true);
