@@ -56,9 +56,15 @@ API-Gateway CLI
   api restart [--port <number>] Stop then start on a port (default .env PORT)
   api status                    Show running instances
   api list                      List all instances across ports
+  api enable                    Start at boot and start it now
+  api disable [--now]           Stop starting at boot (--now also stops it)
   api build                     Build the project
   api logs                      Tail the server log
   api help                      Show this help
+
+When the systemd user unit (${SYSTEMD_UNIT}) is installed, these commands
+drive it through \`systemctl --user\`, so the gateway keeps restarting on crash
+and coming back after a reboot. That unit is the supported way to run it.
 
 After start, the server runs in the background. Access the dashboard
 at http://localhost:${port} and the API at http://localhost:${port}/v1.
@@ -279,54 +285,182 @@ function systemdRunAvailable(): boolean {
 
 const SYSTEMD_UNIT = 'api-gateway.service';
 
-// The systemd user unit (api-gateway.service) runs server/dist/index.js on
-// the .env PORT but is not recorded in our instances file. Detect it via
-// `systemctl --user show` so status/list/stop see it like a CLI instance.
-function systemdInstance() {
+// The systemd user unit (api-gateway.service) is the supported way to run the
+// gateway: it survives reboots (WantedBy=default.target + linger) and restarts
+// on crash (Restart=always). `api start` used to launch a transient
+// `systemd-run --scope`, which has neither — a reboot on 2026-11-28 stopped the
+// gateway for good. The CLI therefore drives the unit through `systemctl
+// --user` instead of competing with it, so `api` stays the one command surface
+// while systemd keeps owning the process lifecycle.
+//
+// Detection is deliberately broader than "is it active": LoadState tells us
+// whether the unit exists AT ALL (loaded vs not-found), which is what lets
+// `api start` tell "no unit here, use a CLI instance" apart from "the unit is
+// stopped — start the unit, do not spawn a second server".
+type UnitInfo = {
+  exists: boolean;
+  loadState: string;
+  activeState: string;
+  subState: string;
+  unitFileState: string;
+  mainPid: number | null;
+  port: number;
+  unitPath: string | null;
+  execStart: string | null;
+  execMissing: boolean;
+  nRestarts: number;
+  execMainStatus: string;
+};
+
+function systemdUnitInfo(): UnitInfo {
+  const empty: UnitInfo = {
+    exists: false, loadState: 'not-found', activeState: 'inactive', subState: 'dead',
+    unitFileState: '', mainPid: null, port: readPort(), unitPath: null, execStart: null,
+    execMissing: false, nRestarts: 0, execMainStatus: '',
+  };
+  let res;
   try {
-    const res = spawnSync('systemctl', ['--user', 'show', SYSTEMD_UNIT, '--property=ActiveState,SubState,MainPID'], { encoding: 'utf8', timeout: 5000 });
-    if (res.status !== 0 || res.error) return null;
-    const props = Object.fromEntries(res.stdout.split('\n').filter(Boolean).map((l) => {
-      const idx = l.indexOf('=');
-      return idx === -1 ? [l, ''] : [l.slice(0, idx), l.slice(idx + 1)];
-    }));
-    if (props.ActiveState !== 'active') return null;
-    const pid = parseInt(props.MainPID, 10);
-    if (!pid || !isRunning(pid)) return null;
-    if (!isOurServerProcess(pid)) return null;
-    // The unit carries no `PORT=` line — the real port comes from the `.env`
-    // in the unit's WorkingDirectory via dotenv. Parse that directory and read
-    // its `.env`; fall back to the repo root. (H32: the old regex `^PORT=`
-    // could never match the template and mis-reported 3001.)
-    const unitPath = join(ROOT, 'resources', 'systemd', SYSTEMD_UNIT);
-    if (!existsSync(unitPath)) return null;
-    const unit = readFileSync(unitPath, 'utf8');
-    const wdMatch = unit.match(/^WorkingDirectory=(.+)$/m);
-    const workDir = wdMatch ? wdMatch[1].trim().replace(/^~/, process.env.HOME || '') : ROOT;
-    return { port: readPort(existsSync(workDir) ? workDir : ROOT), pid, manager: 'systemd' };
-  } catch { return null; }
+    res = spawnSync('systemctl', ['--user', 'show', SYSTEMD_UNIT,
+      '--property=LoadState,ActiveState,SubState,UnitFileState,MainPID,FragmentPath,NRestarts,ExecMainStatus'], { encoding: 'utf8', timeout: 5000 });
+  } catch { return empty; }
+  if (res.error || res.status !== 0) return empty;
+  const props: Record<string, string> = {};
+  for (const line of res.stdout.split('\n')) {
+    if (!line) continue;
+    const idx = line.indexOf('=');
+    if (idx === -1) props[line] = '';
+    else props[line.slice(0, idx)] = line.slice(idx + 1);
+  }
+  if (props.LoadState !== 'loaded') return empty;
+
+  const pid = parseInt(props.MainPID ?? '', 10);
+  const unitPath = props.FragmentPath || null;
+
+  // The unit carries no `PORT=` line — the real port comes from the `.env` in
+  // the unit's WorkingDirectory via dotenv. Prefer the repo copy (it is what
+  // the unit's comments and this CLI both document), then fall back to the
+  // installed fragment so a repo checkout without resources/systemd/ still
+  // reports the right port.
+  let workDir = ROOT;
+  let execStart: string | null = null;
+  const candidates = [join(ROOT, 'resources', 'systemd', SYSTEMD_UNIT)];
+  if (unitPath) candidates.push(unitPath);
+  for (const candidate of candidates) {
+    try {
+      const unit = readFileSync(candidate, 'utf8');
+      const wdMatch = unit.match(/^WorkingDirectory=(.+)$/m);
+      if (wdMatch) workDir = wdMatch[1].trim().replace(/^%h/, process.env.HOME || '').replace(/^~/, process.env.HOME || '');
+      const exMatch = unit.match(/^ExecStart=(.+)$/m);
+      if (exMatch) execStart = exMatch[1].trim();
+      break;
+    } catch { /* try the next candidate */ }
+  }
+
+  // ExecStart may carry systemd modifiers (@ - + ! :) before the path.
+  let execMissing = false;
+  if (execStart) {
+    const bin = execStart.replace(/^[@\-+!:]+/, '').split(/\s+/)[0].replace(/^%h/, process.env.HOME || '');
+    execMissing = !existsSync(bin);
+  }
+
+  return {
+    exists: true,
+    loadState: props.LoadState ?? 'loaded',
+    activeState: props.ActiveState ?? 'inactive',
+    subState: props.SubState ?? 'dead',
+    unitFileState: props.UnitFileState ?? '',
+    mainPid: pid && isRunning(pid) ? pid : null,
+    port: readPort(existsSync(workDir) ? workDir : ROOT),
+    unitPath,
+    execStart,
+    execMissing,
+    nRestarts: parseInt(props.NRestarts ?? '0', 10) || 0,
+    execMainStatus: props.ExecMainStatus ?? '',
+  };
+}
+
+// True when the unit is loaded AND has a live server process. Identity-checked
+// so a recycled PID never makes us think the gateway is up.
+function unitRunning(info: UnitInfo): boolean {
+  return info.exists
+    && info.activeState === 'active'
+    && !!info.mainPid
+    && isOurServerProcess(info.mainPid);
 }
 
 // Normalized instance view shared by list/status output.
 type InstanceView = { pid: number; port?: number; manager: string };
 
-// Combined view: CLI-managed instances (from the registry) plus the
-// systemd unit if active. The systemd instance is read-only — the CLI
-// must never signal it, only point at `systemctl`.
+// Combined view: CLI-managed instances (from the registry) plus the systemd
+// unit when it is actually running a server. A stopped-but-enabled unit is not
+// an "instance" — `api status` reports that separately.
 function allInstances(): Record<string, InstanceView> {
   const inst = cleanInstances();
-  const sd = systemdInstance();
+  const info = systemdUnitInfo();
   const out: Record<string, InstanceView> = {};
   for (const [port, pid] of Object.entries(inst)) out[port] = { pid, manager: 'cli' };
-  if (sd && !out[String(sd.port)]) out[String(sd.port)] = sd;
+  if (unitRunning(info) && !out[String(info.port)]) {
+    out[String(info.port)] = { port: info.port, pid: info.mainPid!, manager: 'systemd' };
+  }
   return out;
 }
 
-function printSystemdHint(port) {
-  console.log(`The systemd unit (${SYSTEMD_UNIT}) is running on port ${port}. It is not managed by this CLI.`);
-  const unitPath = join(ROOT, 'resources', 'systemd', SYSTEMD_UNIT);
-  if (existsSync(unitPath)) console.log(`Stop it with:  systemctl --user stop ${SYSTEMD_UNIT}`);
-  else console.log(`Stop it with:  systemctl --user stop ${SYSTEMD_UNIT}   (unit file not found in repo — check your installed copy)`);
+// Run `systemctl --user <args>` and surface its output. Returns the exit code
+// so callers can decide whether to continue (e.g. `stop` on an already-dead
+// unit) or abort.
+function systemctlUser(args: string[]): { code: number; out: string; err: string } {
+  const res = spawnSync('systemctl', ['--user', ...args], { encoding: 'utf8', timeout: 60000 });
+  if (res.error) return { code: 1, out: '', err: res.error.message };
+  return { code: res.status ?? 1, out: (res.stdout ?? '').trim(), err: (res.stderr ?? '').trim() };
+}
+
+// Start/stop/restart through systemd. systemctl is asynchronous: `start`
+// returns before the server binds its port, so callers still wait for
+// readiness (start) or port release (stop) themselves.
+function unitStart(): { ok: boolean; message: string } {
+  const r = systemctlUser(['start', SYSTEMD_UNIT]);
+  return { ok: r.code === 0, message: r.err || r.out };
+}
+
+function unitStop(): { ok: boolean; message: string } {
+  const r = systemctlUser(['stop', SYSTEMD_UNIT]);
+  return { ok: r.code === 0, message: r.err || r.out };
+}
+
+function unitRestart(): { ok: boolean; message: string } {
+  const r = systemctlUser(['restart', SYSTEMD_UNIT]);
+  return { ok: r.code === 0, message: r.err || r.out };
+}
+
+function unitEnable(now: boolean): { ok: boolean; message: string } {
+  const r = systemctlUser(['enable', ...(now ? ['--now'] : []), SYSTEMD_UNIT]);
+  return { ok: r.code === 0, message: r.err || r.out };
+}
+
+function unitDisable(now: boolean): { ok: boolean; message: string } {
+  const r = systemctlUser(['disable', ...(now ? ['--now'] : []), SYSTEMD_UNIT]);
+  return { ok: r.code === 0, message: r.err || r.out };
+}
+
+// A unit that is `activating` with SubState `auto-restart` is crash-looping:
+// Restart=always keeps relaunching a process that dies immediately (a missing
+// ExecStart binary, a port collision, a bad .env). That is NOT "stopped" — it
+// looks alive to `is-active` and permanently broken to the operator, so it is
+// reported as its own condition.
+function unitCrashLooping(info: UnitInfo): boolean {
+  return info.exists && info.activeState === 'activating' && info.subState === 'auto-restart';
+}
+
+// Why a unit-managed gateway can't serve: reported by status/list so a failed
+// or disabled unit is visible instead of looking like "nothing is running".
+function unitProblem(info: UnitInfo): string | null {
+  if (!info.exists) return null;
+  if (info.execMissing) return `ExecStart binary is missing (${info.execStart}) — did the node/nvm install move?`;
+  if (unitCrashLooping(info)) {
+    return `the unit is crash-looping (${info.nRestarts} restart(s), exit status ${info.execMainStatus || '?'}) — see: api logs`;
+  }
+  if (info.activeState === 'failed') return 'the unit is in a failed state — see: api logs';
+  return null;
 }
 
 async function startServer(port) {
@@ -341,17 +475,69 @@ async function startServer(port) {
     }
   }
 
-  const sd = systemdInstance();
-  if (sd && sd.port === port) {
-    console.log(`Server is already running on port ${port} (systemd unit ${SYSTEMD_UNIT}, PID ${sd.pid}).`);
-    printInfo(port);
+  const info = systemdUnitInfo();
+
+  // The unit is the supported way to run this server. Whenever it exists we
+  // drive it through systemd rather than spawning a competing process: two
+  // servers on the same SQLite database and the same rate-limit ledgers is
+  // never what the operator wants.
+  if (info.exists) {
+    if (unitRunning(info)) {
+      if (info.port === port) {
+        console.log(`Server is already running on port ${port} (systemd unit ${SYSTEMD_UNIT}, PID ${info.mainPid}).`);
+        printInfo(port);
+        return;
+      }
+      console.log(`The systemd unit (${SYSTEMD_UNIT}) is already running on port ${info.port}, not ${port}.`);
+      console.log('Refusing to start a second server: both would share one database and one set of rate-limit ledgers.');
+      console.log(`To change ports, edit PORT in .env and the unit, then run: api restart`);
+      process.exitCode = 1;
+      return;
+    }
+
+    // Unit exists but is not serving (stopped, or failed). Starting a CLI
+    // instance here is what created a duplicate: the enabled unit would come
+    // back at the next boot and collide on the port and the database.
+    if (info.port === port) {
+      const problem = unitProblem(info);
+      if (problem) {
+        console.log(`Note: ${problem}`);
+        // A crash-looping or failed unit needs its restart counter cleared
+        // before `start` is meaningful, otherwise systemd refuses to relaunch
+        // a unit that hit its start limit.
+        systemctlUser(['reset-failed', SYSTEMD_UNIT]);
+      }
+      console.log(`Starting the systemd unit ${SYSTEMD_UNIT} (port ${port})…`);
+      const r = unitStart();
+      if (!r.ok) {
+        console.error(`Failed to start ${SYSTEMD_UNIT}: ${r.message}`);
+        process.exit(1);
+      }
+      try {
+        await waitForReadyViaPort(port);
+      } catch (err) {
+        // Read the unit back so the failure is reported as the unit's own
+        // condition rather than a bare health-check timeout.
+        const after = systemdUnitInfo();
+        const why = unitProblem(after) ?? (err as Error).message;
+        console.error(`The server did not become ready: ${why}`);
+        process.exit(1);
+      }
+      console.log('Server is ready.\n');
+      printInfo(port);
+      return;
+    }
+
+    console.log(`The systemd unit (${SYSTEMD_UNIT}) exists for port ${info.port}, so this server is managed by systemd.`);
+    console.log(`Refusing to spawn a second instance on port ${port}: both would share one database and one set of rate-limit ledgers.`);
+    console.log(`To change ports, edit PORT in .env and the unit, then run: api restart`);
+    process.exitCode = 1;
     return;
   }
 
   if (await portInUse(port)) {
     console.log(`Port ${port} is already in use by another process (not tracked by this CLI).`);
-    console.log('If that is the systemd service, manage it with: systemctl --user status api-gateway.service');
-    console.log('To run a CLI-managed instance instead, stop that service first or pick a free port: api start --port <port>');
+    console.log('To run a CLI-managed instance instead, stop that process first or pick a free port: api start --port <port>');
     return;
   }
 
@@ -430,6 +616,34 @@ async function startServer(port) {
   });
  }
 
+// Readiness poll for a server we did NOT spawn (the systemd unit). Same probe
+// and timeout as waitForReady, minus the child-exit wiring — systemd owns the
+// process, so a failure surfaces as the health check timing out, with the
+// unit's own state available via `api status` / `api logs`.
+function waitForReadyViaPort(port: number) {
+  const start = Date.now();
+  const timeout = 30000;
+  return new Promise<void>((resolve, reject) => {
+    const check = () => {
+      const req = http.get(`http://127.0.0.1:${port}/api/ping`, (res) => {
+        res.resume();
+        if (res.statusCode === 200) { resolve(); return; }
+        retry();
+      });
+      req.on('error', () => retry());
+      req.setTimeout(2000, () => { req.destroy(); retry(); });
+      function retry() {
+        if (Date.now() - start > timeout) {
+          reject(new Error(`Health check timed out after 30s on port ${port}. Check: api logs`));
+        } else {
+          setTimeout(check, 500);
+        }
+      }
+    };
+    check();
+  });
+}
+
 function waitForReady(port, child, logFd) {
   const start = Date.now();
   const timeout = 30000;
@@ -505,10 +719,51 @@ function stopOne(port) {
   const key = String(port);
   const pid = inst[key];
   if (!pid) {
-    const sd = systemdInstance();
-    if (sd && sd.port === port) {
-      printSystemdHint(port);
-      return Promise.resolve();
+    // Not in the registry — but the systemd unit may own this port. That is
+    // the normal case now, and `api stop` has to work on it.
+    const info = systemdUnitInfo();
+    if (info.exists && info.port === port) {
+      // A crash-looping unit is "activating" — it looks alive to is-active but
+      // serves nothing, and left alone it keeps flapping. Stop it properly.
+      if (unitCrashLooping(info)) {
+        console.log(`Stopping the crash-looping systemd unit ${SYSTEMD_UNIT}…`);
+        const r = unitStop();
+        if (!r.ok) {
+          console.error(`Failed to stop ${SYSTEMD_UNIT}: ${r.message}`);
+          process.exitCode = 1;
+          return Promise.resolve();
+        }
+        systemctlUser(['reset-failed', SYSTEMD_UNIT]);
+        return waitPortFree(port).then(() => { console.log('Server stopped.'); });
+      }
+      // A failed unit has nothing to stop, but clearing the failed state is the
+      // difference between `api start` working next time and systemd refusing
+      // to relaunch it.
+      if (info.activeState === 'failed') {
+        console.log(`The systemd unit (${SYSTEMD_UNIT}) is in a failed state; clearing it.`);
+        systemctlUser(['reset-failed', SYSTEMD_UNIT]);
+        if (info.unitFileState === 'enabled') {
+          console.log('It is enabled, so it will start again at boot. Disable that with: api disable');
+        }
+        return Promise.resolve();
+      }
+      if (!unitRunning(info)) {
+        console.log(`The systemd unit (${SYSTEMD_UNIT}) is already stopped.`);
+        if (info.unitFileState === 'enabled') {
+          console.log('It is enabled, so it will start again at boot. Disable that with: api disable');
+        }
+        return Promise.resolve();
+      }
+      console.log(`Stopping the systemd unit ${SYSTEMD_UNIT} (port ${port}, PID ${info.mainPid})…`);
+      const r = unitStop();
+      if (!r.ok) {
+        console.error(`Failed to stop ${SYSTEMD_UNIT}: ${r.message}`);
+        process.exitCode = 1;
+        return Promise.resolve();
+      }
+      return waitPortFree(port).then(() => {
+        console.log('Server stopped.');
+      });
     }
     console.log(`No server running on port ${port}.`);
     return Promise.resolve();
@@ -551,44 +806,112 @@ function stopOne(port) {
 
 function stopAll() {
   const inst = cleanInstances();
-  const sd = systemdInstance();
-  if (sd) {
-    printSystemdHint(sd.port);
-    console.log('Skipping the systemd unit; stopping only CLI-managed instances.');
+  const info = systemdUnitInfo();
+  const ports = Object.keys(inst).map(p => parseInt(p, 10));
+  if (info.exists && (unitRunning(info) || unitCrashLooping(info) || info.activeState === 'failed')) {
+    ports.push(info.port);
   }
-  if (Object.keys(inst).length === 0) { console.log('No CLI-managed servers running.'); return Promise.resolve(); }
-  return Promise.all(Object.keys(inst).map(port => stopOne(parseInt(port, 10))));
+  if (ports.length === 0) {
+    console.log('No servers running.');
+    return Promise.resolve();
+  }
+  return Promise.all(ports.map(port => stopOne(port)));
 }
 
 function showList() {
   const all = allInstances();
+  const info = systemdUnitInfo();
   const ports = Object.keys(all);
-  if (ports.length === 0) { console.log('No servers running.'); return; }
+  if (ports.length === 0) {
+    const problem = unitProblem(info);
+    if (problem) {
+      console.log(`No servers running — ${problem}.`);
+    } else if (info.exists && info.unitFileState === 'enabled') {
+      console.log(`No servers running (the systemd unit is stopped but enabled; start it with: api start).`);
+    } else {
+      console.log('No servers running.');
+    }
+    return;
+  }
   console.log('Running instances:');
   for (const [port, inst] of Object.entries(all)) {
     console.log(`  Port ${port} — PID ${inst.pid}${inst.manager === 'systemd' ? ' (systemd unit)' : ''}`);
   }
+  const problem = unitProblem(info);
+  if (problem && unitRunning(info)) console.log(`  Warning: ${problem}`);
 }
 
 function showStatus() {
   const all = allInstances();
+  const info = systemdUnitInfo();
   const ports = Object.keys(all);
-  if (ports.length === 0) { console.log('No servers running.'); return; }
+  if (ports.length === 0) {
+    const problem = unitProblem(info);
+    if (problem) {
+      console.log(`No servers running. The systemd unit is UNHEALTHY — ${problem}.`);
+    } else if (info.exists && info.unitFileState === 'enabled') {
+      console.log('No servers running. The systemd unit is stopped but enabled — start it with: api start');
+    } else {
+      console.log('No servers running.');
+    }
+    return;
+  }
   if (ports.length === 1) {
     const port = ports[0];
     const inst = all[port];
     const manager = inst.manager === 'systemd' ? ' (systemd unit)' : '';
     console.log(`Server is running on port ${port} (PID ${inst.pid})${manager}.`);
     printInfo(parseInt(port, 10));
+    const problem = unitProblem(info);
+    if (problem) console.log(`  Warning: ${problem}`);
+    if (inst.manager === 'systemd') {
+      console.log(`  Boot:        ${info.unitFileState === 'enabled' ? 'enabled (starts automatically)' : 'disabled (api enable to start at boot)'}`);
+    }
   } else { showList(); }
 }
 
-// `api logs` — print the last 50 lines of the server log, then keep
-// following appends. Pure-Node replacement for spawning GNU `tail -f -n 50`
-// (which does not exist on Windows). Rotation happens between sessions
-// (rotateLogIfNeeded), so a live follow normally only sees growth; a file
-// that shrinks underneath us (manual truncation/rotation) restarts at byte 0.
+// `api logs` — when the gateway runs as the systemd unit, its stdout/stderr go
+// to the journal, NOT to server.log. Tailing server.log there shows a stale
+// file frozen at the last CLI-managed run (exactly what happened after the
+// 2026-11-28 reboot), so journal mode is chosen whenever the unit exists.
+//
+// For CLI-managed instances the original behaviour is kept: print the last 50
+// lines of server.log, then follow appends. Pure-Node replacement for spawning
+// GNU `tail -f -n 50` (which does not exist on Windows). Rotation happens
+// between sessions (rotateLogIfNeeded), so a live follow normally only sees
+// growth; a file that shrinks underneath us (manual truncation/rotation)
+// restarts at byte 0.
 function showLogs() {
+  const info = systemdUnitInfo();
+  const inst = cleanInstances();
+  const unitIsTheInstance = info.exists && (unitRunning(info) || Object.keys(inst).length === 0);
+  if (unitIsTheInstance) { showJournalLogs(); return; }
+  showFileLogs();
+}
+
+// Follow the unit's journal. `-f` keeps following, `-n 50` gives the same tail
+// size the file mode prints. execFile-free: spawn with inherited stdio so the
+// journal's own pager/colour decisions behave as they do in a terminal, and
+// forward Ctrl-C so the user's interrupt stops the follow, not the CLI.
+function showJournalLogs() {
+  const args = ['--user', '-u', SYSTEMD_UNIT, '-n', '50', '-f', '--no-pager'];
+  const child = spawn('journalctl', args, { stdio: 'inherit' });
+  child.on('error', (err) => {
+    console.error(`journalctl failed (${err.message}); falling back to ${LOG_FILE}.`);
+    showFileLogs();
+  });
+  child.on('exit', (code) => {
+    // 130 = interrupted by Ctrl-C, the normal way to leave `-f`.
+    if (code !== 0 && code !== 130) {
+      console.error(`journalctl exited with code ${code}; falling back to ${LOG_FILE}.`);
+      showFileLogs();
+    }
+  });
+  const forward = () => { try { child.kill('SIGINT'); } catch {} };
+  process.once('SIGINT', forward);
+}
+
+function showFileLogs() {
   if (!existsSync(LOG_FILE)) { console.log('No log file found.'); return; }
 
   const TAIL_LINES = 50;
@@ -648,11 +971,13 @@ const COMMAND_FLAGS = {
   stop: ['--port', '-p', '--all', '-a'],
   kill: ['--port', '-p', '--all', '-a'],
   restart: ['--port', '-p'],
+  enable: [],
+  disable: ['--now'],
 };
 
 function parseFlags(cmd, argv) {
   const allowed = COMMAND_FLAGS[cmd] || [];
-  const result = { port: null as number | null, all: false };
+  const result = { port: null as number | null, all: false, now: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (!allowed.includes(a)) {
@@ -667,6 +992,8 @@ function parseFlags(cmd, argv) {
       }
     } else if (a === '--all' || a === '-a') {
       result.all = true;
+    } else if (a === '--now') {
+      result.now = true;
     }
   }
   return result;
@@ -701,28 +1028,94 @@ async function main() {
     else {
       const all = allInstances();
       const ports = Object.keys(all);
-      if (ports.length === 0) { console.log('No servers running.'); }
-      else if (ports.length === 1) {
-        const inst = all[ports[0]];
-        if (inst.manager === 'systemd') { printSystemdHint(inst.port); }
-        else { await stopOne(parseInt(ports[0], 10)); }
+      if (ports.length === 0) {
+        // No live instance, but the unit may still be failed or flapping —
+        // stopping has to reach it, otherwise a broken unit is left looping.
+        const info = systemdUnitInfo();
+        if (info.exists && (unitCrashLooping(info) || info.activeState === 'failed')) {
+          await stopOne(info.port);
+        } else {
+          console.log('No servers running.');
+        }
       }
+      else if (ports.length === 1) { await stopOne(parseInt(ports[0], 10)); }
       else { console.log('Multiple instances running. Use --port or --all:'); showList(); process.exit(1); }
+    }
+    return;
+  }
+
+  if (cmd === 'enable') {
+    const info = systemdUnitInfo();
+    if (!info.exists) {
+      console.error(`No systemd unit found (${SYSTEMD_UNIT}). Install it first: see resources/systemd/.`);
+      process.exit(1);
+    }
+    const r = unitEnable(true);
+    if (!r.ok) { console.error(`Failed to enable ${SYSTEMD_UNIT}: ${r.message}`); process.exit(1); }
+    console.log(`${SYSTEMD_UNIT} enabled — it will start at boot and is starting now.`);
+    await waitForReadyViaPort(info.port);
+    console.log('Server is ready.\n');
+    printInfo(info.port);
+    return;
+  }
+
+  if (cmd === 'disable') {
+    const info = systemdUnitInfo();
+    if (!info.exists) {
+      console.error(`No systemd unit found (${SYSTEMD_UNIT}).`);
+      process.exit(1);
+    }
+    // `disable --now` stops it as well. Without --now the unit keeps running
+    // but stops coming back at boot — the operator may want that window.
+    const r = unitDisable(flags.now);
+    if (!r.ok) { console.error(`Failed to disable ${SYSTEMD_UNIT}: ${r.message}`); process.exit(1); }
+    if (flags.now) {
+      console.log(`${SYSTEMD_UNIT} disabled and stopped.`);
+      await waitPortFree(info.port);
+    } else {
+      console.log(`${SYSTEMD_UNIT} disabled — it will no longer start at boot (still running now; stop it with: api stop).`);
     }
     return;
   }
 
   if (cmd === 'restart') {
     const targetPort = flags.port || readPort();
-    const sd = systemdInstance();
-    if (sd && sd.port === targetPort) {
-      printSystemdHint(targetPort);
-      console.log('Not restarting; the unit is managed by systemd (systemctl --user restart api-gateway.service).');
+    const info = systemdUnitInfo();
+
+    // The unit is the supported runtime, so restart means "systemctl restart"
+    // — rebuild first, exactly as the CLI-managed path does.
+    if (info.exists) {
+      if (info.port !== targetPort) {
+        console.log(`The systemd unit (${SYSTEMD_UNIT}) is configured for port ${info.port}, not ${targetPort}.`);
+        console.log('To change ports, edit PORT in .env and the unit, then run: api restart');
+        process.exit(1);
+      }
+      const problem = unitProblem(info);
+      if (problem) {
+        console.log(`Note: ${problem}`);
+        systemctlUser(['reset-failed', SYSTEMD_UNIT]);
+      }
+      await ensureBuilt();
+      console.log(`Restarting the systemd unit ${SYSTEMD_UNIT} (port ${targetPort})…`);
+      const r = unitRestart();
+      if (!r.ok) { console.error(`Failed to restart ${SYSTEMD_UNIT}: ${r.message}`); process.exit(1); }
+      try {
+        await waitForReadyViaPort(targetPort);
+      } catch (err) {
+        const after = systemdUnitInfo();
+        const why = unitProblem(after) ?? (err as Error).message;
+        console.error(`The server did not become ready: ${why}`);
+        process.exit(1);
+      }
+      console.log('Server is ready.\n');
+      printInfo(targetPort);
       return;
     }
-    // Stop everything this CLI manages, then come back on the target port —
-    // that is what makes `api restart --port 4000` MOVE the server instead
-    // of leaving the old instance running beside the new one.
+
+    // No unit: original CLI-managed behaviour. Stop everything this CLI
+    // manages, then come back on the target port — that is what makes
+    // `api restart --port 4000` MOVE the server instead of leaving the old
+    // instance running beside the new one.
     const inst = cleanInstances();
     for (const port of Object.keys(inst)) await stopOne(parseInt(port, 10));
     await ensureBuilt();
